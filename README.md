@@ -34,6 +34,6 @@ keep.
 
 ## License and provenance
 
-The Windows build is a fork of OpenCode-Unlimited 1.0.3; the upstream CLI is
-kept at `windows/bin/opencode-unlimited.ps1.orig`. See each package's docs for
-details.
+MIT, see `LICENSE`. The Windows build is a fork of OpenCode-Unlimited 1.0.3;
+the upstream CLI is kept at `windows/bin/opencode-unlimited.ps1.orig`. See each
+package's docs for details.
