@@ -1,0 +1,3 @@
+# keep every file byte-exact: the Linux launchers need LF, the Windows
+# scripts keep CRLF, and git must not rewrite either on checkout
+* -text

@@ -1,0 +1,10 @@
+# runtime state and logs, never committed
+*.log
+*.pid
+node_modules/
+__pycache__/
+
+# editor and os noise
+.DS_Store
+Thumbs.db
+desktop.ini

@@ -1,0 +1,64 @@
+#!/usr/bin/env node
+// Start gate: refuse to launch opencode unless hiddify is running and carrying
+// traffic (in hiddify mode). Also applies the proxy environment, if one is set.
+const fs = require("node:fs")
+const path = require("node:path")
+const os = require("node:os")
+const { spawnSync } = require("node:child_process")
+
+const HOME = process.env.HOME || os.homedir()
+const CONF = path.join(process.env.XDG_CONFIG_HOME || path.join(HOME, ".config"), "opencode-unlimited")
+const STATE = path.join(CONF, "state.json")
+const TRACE = "https://cloudflare.com/cdn-cgi/trace"
+const PROXY_VARS = ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"]
+
+function readState() {
+  try {
+    return { mode: "manual", proxy: "", ...JSON.parse(fs.readFileSync(STATE, "utf8")) }
+  } catch {
+    return { mode: "manual", proxy: "" }
+  }
+}
+
+function hiddifyRunning() {
+  if (process.platform === "win32") {
+    const result = spawnSync("tasklist", ["/FI", "IMAGENAME eq Hiddify.exe"], { encoding: "utf8" })
+    return String(result.stdout || "").toLowerCase().includes("hiddify.exe")
+  }
+  return spawnSync("pgrep", ["-fi", "hiddify"], { encoding: "utf8" }).status === 0
+}
+
+function tunnelWorks() {
+  const result = spawnSync("curl", ["-4", "-s", "--connect-timeout", "3", "--max-time", "6", TRACE], {
+    encoding: "utf8",
+    timeout: 9000,
+  })
+  return /^ip=/m.test(String(result.stdout || ""))
+}
+
+function refuse(reason) {
+  process.stderr.write("\n")
+  process.stderr.write("opencode refused to start: " + reason + ".\n")
+  process.stderr.write("open hiddify first, or turn the gate off: unlimited hiddify off\n")
+  process.exit(1)
+}
+
+const state = readState()
+if (state.mode === "hiddify") {
+  if (!hiddifyRunning()) refuse("hiddify is not running")
+  if (!tunnelWorks()) refuse("hiddify is not carrying traffic")
+}
+
+const env = { ...process.env }
+if (state.mode === "proxy" && state.proxy) {
+  for (const name of PROXY_VARS) env[name] = state.proxy
+  env.NO_PROXY = "localhost,127.0.0.1,::1"
+  env.no_proxy = "localhost,127.0.0.1,::1"
+} else {
+  for (const name of PROXY_VARS) delete env[name]
+}
+
+const [target, ...args] = process.argv.slice(2)
+if (!target) process.exit(0)
+const result = spawnSync(target, args, { stdio: "inherit", env })
+process.exit(result.status === null ? 1 : result.status)

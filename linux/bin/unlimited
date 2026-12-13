@@ -1,0 +1,673 @@
+#!/usr/bin/env node
+// opencode-unlimited for Linux - hiddify egress, always-on watcher, start gate.
+const fs = require("node:fs")
+const path = require("node:path")
+const os = require("node:os")
+const { spawn, spawnSync } = require("node:child_process")
+
+const HOME = process.env.HOME || os.homedir()
+const XDG_CONFIG = process.env.XDG_CONFIG_HOME || path.join(HOME, ".config")
+const XDG_DATA = process.env.XDG_DATA_HOME || path.join(HOME, ".local", "share")
+const CONF = path.join(XDG_CONFIG, "opencode-unlimited")
+const STATE = path.join(CONF, "state.json")
+const POOL = path.join(CONF, "pool.txt")
+const VERIFIED = path.join(CONF, "verified.json")
+const PIDFILE = path.join(CONF, "watch.pid")
+const LOGFILE = path.join(CONF, "watch.log")
+const NODEMAP = path.join(CONF, "node-map.json")
+const AUTOSTART = path.join(XDG_CONFIG, "autostart", "opencode-unlimited-watch.desktop")
+const ROOT = path.resolve(__dirname, "..")
+const LIB = path.join(ROOT, "lib")
+const TRACE = "https://cloudflare.com/cdn-cgi/trace"
+
+const SOURCES = [
+  ["http", "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt"],
+  ["socks5", "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks5.txt"],
+  ["http", "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt"],
+  ["socks5", "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt"],
+  ["http", "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/http/data.txt"],
+  ["socks5", "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/socks5/data.txt"],
+  ["http", "https://raw.githubusercontent.com/clarketm/proxy-list/master/proxy-list-raw.txt"],
+  ["socks5", "https://raw.githubusercontent.com/hookzof/socks5_list/master/proxy.txt"],
+  ["http", "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&protocol=http&proxy_format=ipport&format=text"],
+  ["socks5", "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&protocol=socks5&proxy_format=ipport&format=text"],
+]
+
+function ok(text) { console.log("  [+] " + text) }
+function warn(text) { console.log("  [!] " + text) }
+function bad(text) { console.log("  [x] " + text) }
+function info(text) { console.log("      " + text) }
+function step(text) { console.log(text) }
+
+function sleep(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+}
+
+function readJson(file, fallback) {
+  try { return JSON.parse(fs.readFileSync(file, "utf8")) } catch { return fallback }
+}
+
+function writeJson(file, value) {
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  fs.writeFileSync(file, JSON.stringify(value, null, 2) + "\n", "utf8")
+}
+
+function loadState() {
+  return { mode: "manual", proxy: "", auto: false, index: 0, ...readJson(STATE, {}) }
+}
+
+function saveState(state) { writeJson(STATE, state) }
+
+function runHelperJson(name, args, env) {
+  const result = spawnSync(process.execPath, [path.join(LIB, name), ...args], {
+    encoding: "utf8",
+    timeout: 60000,
+    env: { ...process.env, ...(env || {}) },
+  })
+  const text = String(result.stdout || "").trim()
+  if (!text) return null
+  try { return JSON.parse(text) } catch { void 0 }
+  const line = text.split("\n").filter((row) => row.trim().startsWith("{")).pop()
+  if (!line) return null
+  try { return JSON.parse(line) } catch { return null }
+}
+
+function blockKey(ip) {
+  const out = runHelperJson("egress.js", ["key", ip])
+  return (out && out.block) || ""
+}
+
+function blockState(ip) {
+  if (!ip) return null
+  return runHelperJson("egress.js", ["check", ip])
+}
+
+function ledger() {
+  return runHelperJson("egress.js", ["show"])
+}
+
+function spentSet() {
+  const data = ledger()
+  const set = new Set()
+  if (data && Array.isArray(data.blocks)) {
+    for (const row of data.blocks) if (row.spent) set.add(row.block)
+  }
+  return set
+}
+
+function recordBlock(status, ip, country) {
+  if (!ip) return null
+  return runHelperJson("egress.js", ["record", String(status), "0"], {
+    UNLIMITED_EGRESS_IP: ip,
+    UNLIMITED_EGRESS_COUNTRY: country || "",
+  })
+}
+
+function nodeMap() {
+  const data = readJson(NODEMAP, null)
+  return data && data.nodes && typeof data.nodes === "object" ? data.nodes : {}
+}
+
+function mapNode(name, ip, country) {
+  if (!name || !ip) return
+  const nodes = nodeMap()
+  nodes[name] = { ip, block: blockKey(ip), country: country || "", at: Date.now() }
+  writeJson(NODEMAP, { nodes })
+}
+
+function hiddifyPlan() {
+  const plan = runHelperJson("hiddify.js", ["candidates"])
+  if (plan && Array.isArray(plan.candidates) && plan.candidates.length) return plan
+  const status = runHelperJson("hiddify.js", ["status"])
+  if (status && status.selector) return { now: status.selector, candidates: [] }
+  return null
+}
+
+function printPlan(tries) {
+  const state = loadState()
+  const trace = curlTrace({})
+  const led = ledger()
+  step("==> hunt plan (dry run, nothing changes)")
+  info("mode     : " + state.mode)
+  info("current  : " + (trace.ip || "unknown") + (trace.loc ? " " + trace.loc : ""))
+  if (led) {
+    info("ledger   : " + led.spent + " spent of " + led.total + " seen today")
+    for (const row of led.blocks) {
+      info("  " + String(row.block).padEnd(24) + (row.spent ? "SPENT" : "open ") + "  open=" + row.open + " refused=" + row.refused)
+    }
+  } else {
+    warn("ledger unreadable, every block looks unknown")
+  }
+  if (state.mode === "hiddify") {
+    const plan = hiddifyPlan()
+    if (plan) {
+      const spent = spentSet()
+      const nodes = nodeMap()
+      let mapped = 0
+      let dead = 0
+      for (const name of plan.candidates || []) {
+        const entry = nodes[name]
+        if (!entry || !entry.ip) continue
+        mapped += 1
+        if (spent.has(entry.block || blockKey(entry.ip))) dead += 1
+      }
+      info("selector : " + plan.now)
+      info("nodes    : " + (plan.candidates || []).length + " concrete, " + mapped + " mapped, " + dead + " mapped to spent blocks")
+    } else {
+      warn("hiddify api did not return a node list")
+    }
+  }
+  info("would try: " + tries + " blocks")
+  info("probe    : none, the next real request confirms the route")
+}
+
+function curlTrace(options = {}) {
+  const args = ["-s", "--connect-timeout", "3", "--max-time", options.timeout || 8]
+  if (options.ipv4) args.push("--ipv4")
+  if (options.proxy) args.push("--proxy", options.proxy)
+  args.push(TRACE)
+  const result = spawnSync("curl", args, { encoding: "utf8", timeout: (options.timeout || 8) * 1000 + 2000 })
+  const text = String(result.stdout || "")
+  const pick = (name) => (new RegExp("^" + name + "=(.+)$", "m").exec(text) || [])[1] || ""
+  return { ip: pick("ip"), loc: pick("loc"), warp: pick("warp") }
+}
+
+function hiddifyRunning() {
+  if (process.platform === "win32") {
+    const result = spawnSync("tasklist", ["/FI", "IMAGENAME eq Hiddify.exe"], { encoding: "utf8" })
+    return String(result.stdout || "").toLowerCase().includes("hiddify.exe")
+  }
+  const result = spawnSync("pgrep", ["-fi", "hiddify"], { encoding: "utf8" })
+  return result.status === 0
+}
+
+function readPid() {
+  try { return Number(fs.readFileSync(PIDFILE, "utf8").trim().split(/\s+/)[0]) || 0 } catch { return 0 }
+}
+
+function pidAlive(pid) {
+  if (!pid) return false
+  try { process.kill(pid, 0); return true } catch { return false }
+}
+
+function poolList() {
+  try {
+    return fs.readFileSync(POOL, "utf8").split(/\r?\n/).map((row) => row.trim()).filter((row) => /^(socks5h?|https?):\/\//.test(row))
+  } catch { return [] }
+}
+
+function verifiedList(maxAgeHours = 12) {
+  const data = readJson(VERIFIED, null)
+  if (!data || !Array.isArray(data.ok)) return []
+  const cutoff = Date.now() - maxAgeHours * 3600000
+  return data.ok
+    .filter((entry) => entry && entry.url && (!entry.at || Number(entry.at) >= cutoff))
+    .sort((a, b) => Number(a.ms || 0) - Number(b.ms || 0))
+    .map((entry) => entry.url)
+}
+
+function rotateHiddify(tries, currentKey, spentPoint) {
+  const plan = hiddifyPlan()
+  if (!plan) { warn("hiddify api not reachable"); return false }
+  const original = plan.now || ""
+  const nodes = nodeMap()
+  const tried = new Set()
+  let switches = 0
+  let restored = false
+  const restore = () => {
+    if (restored || !original) return
+    restored = true
+    runHelperJson("hiddify.js", ["use", original])
+    info("selector restored to " + original)
+  }
+  const candidates = Array.isArray(plan.candidates) ? plan.candidates : []
+  if (!candidates.length) {
+    for (let attempt = 1; attempt <= tries; attempt += 1) {
+      const out = runHelperJson("hiddify.js", ["next"])
+      if (!out || !out.set) { warn("hiddify: could not switch the exit node"); break }
+      info("  hiddify -> " + out.set)
+      sleep(2000)
+      const after = curlTrace({})
+      if (!after.ip) continue
+      mapNode(out.set, after.ip, after.loc)
+      const key = blockKey(after.ip)
+      if (!key) continue
+      if (key === currentKey) { info("  same block " + after.ip + ", moving on"); continue }
+      if (spentPoint.has(key)) { warn("  already spent: " + key); continue }
+      if (tried.has(key)) { info("  block already tried: " + key); continue }
+      tried.add(key)
+      ok("route set: " + after.ip + " " + after.loc)
+      return true
+    }
+    restore()
+    warn("no unspent egress block after " + tries + " try/tries")
+    return false
+  }
+  for (const name of candidates) {
+    if (switches >= tries) break
+    const known = nodes[name]
+    if (known && known.block && spentPoint.has(known.block)) continue
+    const out = runHelperJson("hiddify.js", ["use", name])
+    if (!out || out.set !== name) continue
+    switches += 1
+    info("  hiddify -> " + name)
+    sleep(2000)
+    const after = curlTrace({})
+    if (!after.ip) continue
+    mapNode(name, after.ip, after.loc)
+    const key = blockKey(after.ip)
+    if (!key) continue
+    if (key === currentKey) { info("  same block " + after.ip + ", moving on"); continue }
+    if (spentPoint.has(key)) { warn("  already spent: " + key); continue }
+    if (tried.has(key)) { info("  block already tried: " + key); continue }
+    tried.add(key)
+    ok("route set: " + after.ip + " " + after.loc)
+    return true
+  }
+  restore()
+  warn("no unspent egress block found after " + switches + " switch(es)")
+  return false
+}
+
+function rotateProxy(state, tries, currentKey, spentPoint) {
+  const pool = poolList()
+  if (!pool.length) { warn("pool is empty, run: unlimited proxy pool refresh"); return false }
+  const tried = new Set()
+  const start = Number(state.index || 0)
+  let switches = 0
+  for (let step = 0; step < pool.length && switches < tries; step += 1) {
+    const index = (start + step) % pool.length
+    const url = pool[index]
+    const after = curlTrace({ proxy: url })
+    if (!after.ip) continue
+    switches += 1
+    state.index = index
+    state.proxy = url
+    saveState(state)
+    info("  proxy -> " + url)
+    const key = blockKey(after.ip)
+    if (!key) continue
+    if (key === currentKey) { info("  same block " + after.ip); continue }
+    if (spentPoint.has(key)) { warn("  already spent: " + key); continue }
+    if (tried.has(key)) { info("  block already tried: " + key); continue }
+    tried.add(key)
+    ok("route set: " + after.ip + " " + after.loc + " via " + url)
+    return true
+  }
+  warn("no unspent egress block found in " + pool.length + " proxies")
+  return false
+}
+
+function rotate(tries = 6, options = {}) {
+  const state = loadState()
+  const move = Boolean(options.move)
+  const before = curlTrace({})
+  const currentKey = blockKey(before.ip)
+  const spentPoint = spentSet()
+  if (options.dry) { printPlan(tries); return false }
+  if (before.ip && !move) {
+    const known = blockState(before.ip)
+    if (known && known.known && !known.spent) {
+      ok("current block is open: " + before.ip + " " + before.loc)
+      info("not rotating, the block is unspent; pass -Move to hunt anyway")
+      return true
+    }
+  }
+  if (state.mode === "hiddify") return rotateHiddify(tries, currentKey, spentPoint)
+  if (state.mode === "proxy") return rotateProxy(state, tries, currentKey, spentPoint)
+  warn("mode is manual, nothing to rotate (run: unlimited hiddify on)")
+  return false
+}
+
+function cmdOn() {
+  const state = loadState()
+  state.mode = "hiddify"
+  state.auto = true
+  saveState(state)
+  ok("mode hiddify, auto on")
+  daemonOn()
+}
+
+function cmdOff() {
+  daemonOff()
+  const state = loadState()
+  state.mode = "manual"
+  state.proxy = ""
+  state.auto = false
+  saveState(state)
+  ok("watcher stopped, autostart gone, mode manual")
+}
+
+function cmdStatus() {
+  const state = loadState()
+  step("==> opencode-unlimited status")
+  info("mode     : " + state.mode + (state.auto ? ", auto" : ""))
+  info("proxy    : " + (state.proxy || "none"))
+  info("watcher  : " + (pidAlive(readPid()) ? "running (pid " + readPid() + ")" : "stopped"))
+  info("autostart: " + (fs.existsSync(AUTOSTART) ? "installed" : "absent"))
+  const hd = runHelperJson("hiddify.js", ["status"])
+  if (hd && hd.api) info("hiddify  : " + hd.api + ", selector " + hd.selector + " (" + hd.choices + " choices)")
+  else info("hiddify  : api not reachable")
+  const trace = curlTrace({})
+  info("egress   : " + (trace.ip || "unknown") + (trace.loc ? " " + trace.loc : "") + (trace.warp ? " warp=" + trace.warp : ""))
+  info("block    : " + (blockKey(trace.ip) || "unknown"))
+  const led = ledger()
+  if (led) info("blocks   : " + led.spent + " spent of " + led.total + " today, " + Math.floor(led.secondsToReset / 60) + " min to reset")
+  const pool = poolList()
+  const verified = verifiedList()
+  info("pool     : " + pool.length + " raw, " + verified.length + " verified")
+}
+
+function cmdHiddify(sub, rest) {
+  const state = loadState()
+  if (sub === "on") {
+    state.mode = "hiddify"
+    state.proxy = ""
+    saveState(state)
+    ok("hiddify mode on, egress follows the hiddify tunnel")
+    return
+  }
+  if (sub === "off") {
+    state.mode = "manual"
+    saveState(state)
+    ok("hiddify mode off, back to manual")
+    return
+  }
+  if (sub === "rotate") {
+    const tries = Number(flag(rest, ["-Tries", "--tries"]) || 6)
+    const dry = rest.includes("-Dry") || rest.includes("--dry") || rest.includes("--dry-run")
+    const move = rest.includes("-Move") || rest.includes("--move")
+    rotate(tries, { dry, move })
+    return
+  }
+  if (sub === "check") {
+    if (state.mode !== "hiddify") { info("gate inactive, mode is " + state.mode); process.exit(0) }
+    if (!hiddifyRunning()) { bad("hiddify is not running"); process.exit(1) }
+    const trace = curlTrace({ ipv4: true, timeout: 6 })
+    if (trace.ip) { ok("hiddify tunnel ok: " + trace.ip + " " + trace.loc); process.exit(0) }
+    bad("hiddify tunnel is not carrying traffic")
+    process.exit(1)
+  }
+  const hd = runHelperJson("hiddify.js", ["status"])
+  const trace = curlTrace({ ipv4: true })
+  if (hd && hd.api) {
+    info("api      : " + hd.api)
+    info("selector : " + hd.selector + "  (" + hd.choices + " choices)")
+  } else {
+    warn("hiddify api not reachable")
+  }
+  info("ip       : " + (trace.ip ? trace.ip + "  " + trace.loc : "unknown"))
+  info("mode     : " + state.mode)
+}
+
+function desktopEntry() {
+  const exec = '"' + process.execPath + '" "' + path.join(ROOT, "bin", "unlimited") + '" watch -f -a'
+  return [
+    "[Desktop Entry]",
+    "Type=Application",
+    "Name=OpenCode Unlimited Watch",
+    "Comment=Rotates hiddify when a free limit lands",
+    "Exec=" + exec,
+    "Terminal=false",
+    "Hidden=false",
+    "X-GNOME-Autostart-enabled=true",
+    "",
+  ].join("\n")
+}
+
+function daemonOn() {
+  fs.mkdirSync(path.dirname(AUTOSTART), { recursive: true })
+  fs.writeFileSync(AUTOSTART, desktopEntry(), "utf8")
+  ok("autostart entry: " + AUTOSTART)
+  if (pidAlive(readPid())) { info("watcher already running (pid " + readPid() + ")"); return }
+  const logFd = fs.openSync(LOGFILE, "a")
+  const child = spawn(process.execPath, [path.join(ROOT, "bin", "unlimited"), "watch", "-f", "-a"], {
+    detached: true,
+    stdio: ["ignore", logFd, logFd],
+  })
+  child.unref()
+  ok("watcher running (pid " + child.pid + "), log " + LOGFILE)
+}
+
+function daemonOff() {
+  const pid = readPid()
+  if (pidAlive(pid)) {
+    try { process.kill(pid, "SIGTERM") } catch { void 0 }
+    ok("watcher stopped")
+  }
+  try { fs.rmSync(PIDFILE) } catch { void 0 }
+  try { fs.rmSync(AUTOSTART) } catch { void 0 }
+}
+
+function cmdDaemon(sub) {
+  if (sub === "on") { const state = loadState(); state.auto = true; saveState(state); daemonOn(); return }
+  if (sub === "off") { const state = loadState(); state.auto = false; saveState(state); daemonOff(); return }
+  info("watcher  : " + (pidAlive(readPid()) ? "running (pid " + readPid() + ")" : "stopped"))
+  info("autostart: " + (fs.existsSync(AUTOSTART) ? "installed" : "absent"))
+}
+
+function cmdWatch(rest) {
+  const follow = rest.includes("-f") || rest.includes("-Follow") || rest.includes("--follow")
+  const auto = rest.includes("-a") || rest.includes("-Auto") || rest.includes("--auto")
+  fs.mkdirSync(CONF, { recursive: true })
+  fs.writeFileSync(PIDFILE, String(process.pid), "utf8")
+  const cleanup = () => { try { if (readPid() === process.pid) fs.rmSync(PIDFILE) } catch { void 0 } }
+  process.on("SIGINT", () => { cleanup(); process.exit(0) })
+  process.on("SIGTERM", () => { cleanup(); process.exit(0) })
+  step("==> free limit watcher")
+  let first = true
+  for (;;) {
+    const scan = runHelperJson("log-watch.js", ["scan"])
+    if (!scan || !scan.file) { bad("no opencode log found, start opencode once"); cleanup(); return }
+    if (first) {
+      info("log    : " + scan.file)
+      info("offset : " + scan.from + " -> " + scan.offset)
+      first = false
+    }
+    const hits = (scan.events || []).filter((event) => event.kind === "rotate").length
+    if (auto && hits > 0) {
+      warn(hits + " limit event(s) in the log, rotating")
+      const current = curlTrace({})
+      if (current.ip) recordBlock(429, current.ip, current.loc)
+      rotate(6)
+    }
+    if (!follow) { cleanup(); return }
+    sleep(5000)
+  }
+}
+
+function convertList(text, scheme) {
+  const found = []
+  const pattern = /(?:(socks5h?|socks4a?|https?):\/\/)?(\d{1,3}(?:\.\d{1,3}){3}):(\d{2,5})/g
+  let match
+  while ((match = pattern.exec(text))) {
+    const octets = match[2].split(".").map(Number)
+    if (octets.some((part) => part > 255)) continue
+    const port = Number(match[3])
+    if (port < 1 || port > 65535) continue
+    const tag = (match[1] || "").toLowerCase()
+    let proto = scheme
+    if (tag) {
+      if (tag.startsWith("socks5")) proto = "socks5"
+      else if (tag === "https" || tag === "http") proto = "http"
+      else continue
+    }
+    const url = proto + "://" + match[2] + ":" + port
+    if (!found.includes(url)) found.push(url)
+  }
+  return found
+}
+
+function refreshPool() {
+  const all = []
+  for (const [scheme, url] of SOURCES) {
+    info("list: " + url)
+    const result = spawnSync("curl", ["-s", "-L", "--max-time", "20", url], { encoding: "utf8", timeout: 30000 })
+    const found = convertList(String(result.stdout || ""), scheme)
+    if (!found.length) continue
+    info("  " + found.length + " candidates")
+    for (const entry of found) if (!all.includes(entry)) all.push(entry)
+  }
+  if (!all.length) { warn("every proxy source came back empty"); return 0 }
+  for (let i = all.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1))
+    ;[all[i], all[j]] = [all[j], all[i]]
+  }
+  const picked = all.slice(0, 400)
+  fs.mkdirSync(CONF, { recursive: true })
+  fs.writeFileSync(POOL, picked.join("\n") + "\n", "utf8")
+  ok(picked.length + " candidates kept from " + SOURCES.length + " sources")
+  return picked.length
+}
+
+function harvest(limit, concurrency, urls) {
+  const args = ["--out", VERIFIED, "--limit", String(limit), "--concurrency", String(concurrency), "--timeout", "7000"]
+  if (urls && urls.length) {
+    for (const url of urls) args.push("--extra", url)
+  } else if (fs.existsSync(POOL)) {
+    args.push("--pool", POOL)
+  }
+  const result = spawnSync(process.execPath, [path.join(LIB, "proxy-harvest.js"), ...args], { encoding: "utf8", timeout: 600000 })
+  for (const line of String(result.stdout || "").split("\n")) if (line.trim()) info(line)
+  return readJson(VERIFIED, null)
+}
+
+function cmdProxy(rest) {
+  const sub = rest[0] || "status"
+  const state = loadState()
+  if (sub === "set") {
+    const url = rest[1] || ""
+    if (!/^(socks5h?|https?):\/\/.+/.test(url)) { bad("expected socks5://host:port or http://host:port"); return }
+    state.proxy = url
+    state.mode = "proxy"
+    saveState(state)
+    ok("proxy set: " + url)
+    return
+  }
+  if (sub === "off") {
+    state.proxy = ""
+    if (state.mode === "proxy") state.mode = "manual"
+    saveState(state)
+    ok("proxy cleared")
+    return
+  }
+  if (sub === "pool") {
+    const action = rest[1] || "status"
+    if (action === "refresh" || action === "fetch") { refreshPool(); return }
+    if (action === "harvest") {
+      const limit = Number(flag(rest, ["-Limit", "--limit"]) || 120)
+      const concurrency = Number(flag(rest, ["-Concurrency", "--concurrency"]) || 40)
+      if (!poolList().length) refreshPool()
+      const result = harvest(limit, concurrency)
+      ok((result && result.ok ? result.ok.length : 0) + " working proxies kept")
+      return
+    }
+    if (action === "clear") {
+      try { fs.rmSync(POOL) } catch { void 0 }
+      try { fs.rmSync(VERIFIED) } catch { void 0 }
+      ok("pool cleared")
+      return
+    }
+    info("pool     : " + poolList().length + " raw")
+    info("verified : " + verifiedList().length + " working")
+    for (const url of verifiedList().slice(0, 10)) info("  -> " + url)
+    return
+  }
+  if (sub === "test") {
+    const top = Number(flag(rest, ["-Top", "--top"]) || 20)
+    const pool = verifiedList().concat(poolList().filter((url) => !verifiedList().includes(url)))
+    if (!pool.length) { bad("pool is empty, run: unlimited proxy pool refresh"); return }
+    const urls = pool.slice(0, top)
+    info("probing " + urls.length + " proxies concurrently")
+    const result = harvest(urls.length, 40, urls)
+    ok((result && result.ok ? result.ok.length : 0) + " usable of " + urls.length + " probed")
+    return
+  }
+  info("upstream : " + (state.proxy || "none"))
+  info("mode     : " + state.mode)
+  info("pool     : " + poolList().length + " raw, " + verifiedList().length + " verified")
+}
+
+function flag(rest, names) {
+  for (let i = 0; i < rest.length - 1; i += 1) if (names.includes(rest[i])) return rest[i + 1]
+  return ""
+}
+
+function cmdBlock(rest) {
+  const sub = (rest[0] || "show").toLowerCase()
+  const trace = curlTrace({})
+  if (sub === "check") {
+    if (!trace.ip) { bad("could not read the egress ip"); return }
+    const state = blockState(trace.ip)
+    step("==> " + trace.ip + "  block " + (state ? state.block : "?"))
+    if (state && state.spent) {
+      warn("SPENT - refused today, dead until 00:00 UTC")
+      info("change the address, or switch model")
+    } else {
+      ok("no refusal recorded today on this block")
+    }
+    return
+  }
+  if (sub === "spent" || sub === "mark") {
+    if (!trace.ip) { bad("could not read the egress ip"); return }
+    recordBlock(429, trace.ip, trace.loc)
+    warn("marked spent: " + trace.ip + "  block " + blockKey(trace.ip))
+    info("the hunt will skip this block until 00:00 UTC")
+    return
+  }
+  const led = ledger()
+  if (!led) { bad("egress ledger unreadable"); return }
+  step("==> egress blocks seen today (" + led.total + ", spent " + led.spent + ")")
+  info("the meter keys on the block, an ipv4 address or an ipv6 /64")
+  for (const row of led.blocks) {
+    info(String(row.block).padEnd(24) + " " + (row.spent ? "SPENT" : "open ") + "  open=" + row.open + " refused=" + row.refused + "  last=" + row.lastStatus)
+  }
+  step("")
+  info("reset at 00:00 UTC, in " + Math.floor(led.secondsToReset / 60) + " minutes")
+}
+
+function help() {
+  step("unlimited <command>")
+  step("")
+  info("on | off             hiddify egress, watcher and autostart on/off")
+  info("status               mode, watcher, hiddify, egress, blocks, pool")
+  info("hiddify on|off       use the running hiddify tunnel as egress")
+  info("hiddify rotate       switch exit nodes until an unspent block is found")
+  info("hiddify check        exit 0/1, used by the start gate")
+  info("daemon on|off        watcher plus autostart entry")
+  info("watch [-f] [-a]      read the opencode log, rotate on limit lines")
+  info("hunt [-Tries N]      move to the first unspent block, no probe")
+  info("hunt -Dry            show the ledger, node map and candidates only")
+  info("hunt -Move           rotate even if the current block is still open")
+  info("block                egress blocks seen today, and which are spent")
+  info("block check          is the address you are on now still usable")
+  info("block spent          record a refusal on the address you are on now")
+  info("proxy set <url>      route through socks5:// or http://")
+  info("proxy off            drop the upstream")
+  info("proxy pool refresh   pull the free proxy lists")
+  info("proxy pool harvest   verify concurrently, keep the working ones")
+  info("proxy test [-Top N]  probe the best N candidates")
+}
+
+function main() {
+  const argv = process.argv.slice(2)
+  const command = (argv[0] || "help").toLowerCase()
+  const rest = argv.slice(1)
+  if (command === "on") return cmdOn()
+  if (command === "off") return cmdOff()
+  if (command === "status") return cmdStatus()
+  if (command === "hiddify") return cmdHiddify(rest[0] || "status", rest)
+  if (command === "daemon") return cmdDaemon(rest[0] || "status")
+  if (command === "watch") return cmdWatch(rest)
+  if (command === "hunt") {
+    const tries = Number(flag(rest, ["-Tries", "--tries"]) || 6)
+    const dry = rest.includes("-Dry") || rest.includes("--dry") || rest.includes("--dry-run")
+    const move = rest.includes("-Move") || rest.includes("--move")
+    return void rotate(tries, { dry, move })
+  }
+  if (command === "block") return cmdBlock(rest)
+  if (command === "proxy") return cmdProxy(rest)
+  help()
+}
+
+main()
